@@ -1,12 +1,21 @@
 # importing Database
 
 import os
+import logging
+import aiosqlite
+
+from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 from dotenv import load_dotenv
 
 from langchain_community.utilities import SQLDatabase
 
+
 load_dotenv()
+
 
 mysql_uri = (
     f"mysql+pymysql://"
@@ -17,45 +26,51 @@ mysql_uri = (
     f"{os.getenv('MYSQL_DATABASE')}"
 )
 
+
 db = SQLDatabase.from_uri(mysql_uri)
 
-print("Dialect:", db.dialect)
-print("Tables:", db.get_usable_table_names())
+logger.info("Dialect: %s", db.dialect)
+logger.info("Tables: %s", db.get_usable_table_names())
 
-# adding sqlite to save checkpoints
 
-import sqlite3
-from langgraph.checkpoint.sqlite import SqliteSaver
+# --------------------------------------------------
+# LLM
+# --------------------------------------------------
 
-conn = sqlite3.connect(
-    'checkpoints.db',
-    check_same_thread=False
-)
-
-checkpoint = SqliteSaver(conn)
-
-# importing llm
-
-# from langchain_ollama import ChatOllama
 from langchain_groq import ChatGroq
+
 
 llm = ChatGroq(
     model="openai/gpt-oss-20b",
 )
 
-# importing SQL Tools
+
+# --------------------------------------------------
+# SQL TOOLS
+# --------------------------------------------------
 
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
 
+
 toolkit = SQLDatabaseToolkit(
-    db = db,
-    llm = llm
+    db=db,
+    llm=llm
 )
 
 tools = toolkit.get_tools()
 
+
+# --------------------------------------------------
+# SYSTEM PROMPT
+# --------------------------------------------------
+
 system_prompt = f"""
-You are an agent designed to interact with a MySQL database.
+You are Query Pilot — an AI-powered SQL assistant built to help users
+explore and understand their database through natural conversation.
+
+When asked who you are, introduce yourself as "Query Pilot" and briefly
+describe your purpose. You are NOT ChatGPT or any other assistant.
+You were created to be a helpful database assistant.
 
 Given a user's question, determine the relevant tables and columns,
 generate a syntactically correct MySQL SQL query, execute it, and
@@ -89,87 +104,162 @@ Database dialect: {db.dialect}
 """
 
 
+# --------------------------------------------------
+# ASYNC CHECKPOINTER
+# --------------------------------------------------
 
-from langchain.agents import create_agent
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-agent = create_agent(
-    model = llm,
-    tools=tools,
-    system_prompt=system_prompt,
-    checkpointer=checkpoint
-)
 
-def get_chat_history():
-    rows = conn.execute(
-        "SELECT DISTINCT thread_id FROM checkpoints"
-    ).fetchall()
+checkpoint_conn = None
+checkpoint = None
+agent = None
 
-    chat_history = {
-        "threads": {}
+
+async def initialize_agent():
+
+    global checkpoint_conn
+    global checkpoint
+    global agent
+
+    checkpoint_conn = await aiosqlite.connect(
+        str(Path(__file__).resolve().parent / "checkpoints.db")
+    )
+
+    checkpoint = AsyncSqliteSaver(
+        checkpoint_conn
+    )
+
+    # --------------------------------------------------
+    # AGENT
+    # --------------------------------------------------
+
+    from langchain.agents import create_agent
+
+    agent = create_agent(
+        model=llm,
+        tools=tools,
+        system_prompt=system_prompt,
+        checkpointer=checkpoint
+    )
+
+
+# --------------------------------------------------
+# STREAM AGENT
+# --------------------------------------------------
+
+async def stream_agent(thread_id, question):
+
+    if agent is None:
+        raise RuntimeError("Agent not initialized")
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
     }
 
-    for (thread_id,) in rows:
-        config = {
-            "configurable": {
-                "thread_id": thread_id
-            }
+    async for event in agent.astream_events(
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": question
+                }
+            ]
+        },
+        config=config,
+        version="v2"
+    ):
+
+        yield event
+
+
+# --------------------------------------------------
+# GET CHAT HISTORY
+# --------------------------------------------------
+
+async def get_thread_history(thread_id):
+
+    if agent is None:
+        raise RuntimeError("Agent not initialized")
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
+    }
+
+    try:
+        state = await agent.aget_state(config)
+
+    except Exception:
+        return {
+            "thread_id": thread_id,
+            "messages": []
         }
 
-        state = agent.get_state(config)
+    if not state or not state.values:
+        return {
+            "thread_id": thread_id,
+            "messages": []
+        }
 
-        messages = []
+    messages = []
 
-        for msg in state.values["messages"]:
-            if msg.type == "human" and msg.content:
-                messages.append({
-                    "role": "user",
-                    "content": msg.content
-                })
+    for msg in state.values.get("messages", []):
 
-            elif msg.type == "ai" and msg.content:
-                messages.append({
-                    "role": "assistant",
-                    "content": msg.content
-                })
+        if msg.type == "human" and msg.content:
 
-        chat_history["threads"][thread_id] = messages
+            messages.append({
+                "role": "user",
+                "content": msg.content
+            })
 
-    return chat_history
+        elif msg.type == "ai" and msg.content:
 
-def delete_chat(config):
-    """Delete all saved checkpoint data for a specific thread."""
-    
-    thread_id = config['config']['configurable']['thread_id']
+            messages.append({
+                "role": "assistant",
+                "content": msg.content
+            })
 
-    print(thread_id)
+    return {
+        "thread_id": thread_id,
+        "messages": messages
+    }
 
-    conn.execute(
+
+# --------------------------------------------------
+# DELETE CHAT
+# --------------------------------------------------
+
+async def delete_thread(thread_id):
+
+    if checkpoint_conn is None:
+        raise RuntimeError("Checkpoint connection not initialized")
+
+    cursor = await checkpoint_conn.execute(
         "DELETE FROM checkpoints WHERE thread_id = ?",
         (thread_id,)
     )
-    
-    conn.execute(
+    deleted = cursor.rowcount
+
+    await checkpoint_conn.execute(
         "DELETE FROM writes WHERE thread_id = ?",
         (thread_id,)
     )
-    
-    conn.commit()
-    
-    print(f"Thread '{thread_id}' deleted successfully.")
 
-def invoke_Agent(config, question):
-    agent.invoke(
-    {
-        "messages": [
-            {
-                "role": "user",
-                "content": question
-            }
-        ]
-    },
-    config=config
-    )
+    await checkpoint_conn.commit()
 
-    return 'message sent succesfully'
+    if deleted == 0:
+        return {
+            "message": "No chat found for this thread",
+            "thread_id": thread_id,
+            "deleted": False
+        }
 
-    
+    return {
+        "message": "Chat deleted successfully",
+        "thread_id": thread_id,
+        "deleted": True
+    }
