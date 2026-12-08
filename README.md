@@ -62,8 +62,8 @@ Text-To-SQL-Agent/
 ### Step 1 — Clone the repo
 
 ```bash
-git clone https://github.com/jassi789012/Text-To-SQL-Agent.git
-cd Text-To-SQL-Agent
+git clone https://github.com/jassi789012/Query-Pilot.git
+cd Query-Pilot
 ```
 
 ### Step 2 — Install Python dependencies
